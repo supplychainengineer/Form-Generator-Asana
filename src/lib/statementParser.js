@@ -14,6 +14,134 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
 // ---------------------------------------------------------------- text lines
 
+async function pageItems(page) {
+  const ops = await page.getOperatorList()
+  // pdf.js's getTextContent() treats glyphs near the left edge as off-page and
+  // drops them when the font size is negative, as in ledgers exported through
+  // "Data Dynamics Reports". Present up to at least pdfjs-dist 6.5.
+  const mirrored = ops.fnArray.some(
+    (fn, i) => fn === pdfjs.OPS.setFont && ops.argsArray[i][1] < 0
+  )
+  if (mirrored) return itemsFromOperators(page, ops)
+
+  const content = await page.getTextContent()
+  return content.items
+    .filter((it) => it.str && it.str.trim())
+    .map((it) => ({
+      str: it.str,
+      x: it.transform[4],
+      y: it.transform[5],
+      w: it.width,
+      h: Math.abs(it.transform[3]) || 10,
+    }))
+}
+
+// Rebuilds positioned text from the page's drawing operators, one item per
+// "show text" operation.
+function itemsFromOperators(page, { fnArray, argsArray }) {
+  const { OPS, Util } = pdfjs
+  const IDENTITY = [1, 0, 0, 1, 0, 0]
+  const items = []
+  const stack = []
+  let g = {
+    ctm: IDENTITY, size: 0, unit: 0.001, hScale: 1,
+    charSpacing: 0, wordSpacing: 0, leading: 0, rise: 0,
+  }
+  let tm = IDENTITY
+  let lineTm = IDENTITY
+  const move = (x, y) => {
+    lineTm = Util.transform(lineTm, [1, 0, 0, 1, x, y])
+    tm = lineTm
+  }
+
+  fnArray.forEach((fn, i) => {
+    const a = argsArray[i]
+    switch (fn) {
+      case OPS.save:
+        stack.push({ ...g })
+        break
+      case OPS.restore:
+      case OPS.paintFormXObjectEnd:
+        if (stack.length) g = stack.pop()
+        break
+      case OPS.paintFormXObjectBegin:
+        stack.push({ ...g })
+        if (a[0]) g.ctm = Util.transform(g.ctm, a[0])
+        break
+      case OPS.transform:
+        g.ctm = Util.transform(g.ctm, a)
+        break
+      case OPS.beginText:
+        tm = lineTm = IDENTITY
+        break
+      case OPS.setFont: {
+        const font = page.commonObjs.has(a[0]) ? page.commonObjs.get(a[0]) : null
+        g.unit = font?.fontMatrix?.[0] || 0.001
+        g.size = a[1]
+        break
+      }
+      case OPS.setHScale:
+        g.hScale = a[0] / 100
+        break
+      case OPS.setCharSpacing:
+        g.charSpacing = a[0]
+        break
+      case OPS.setWordSpacing:
+        g.wordSpacing = a[0]
+        break
+      case OPS.setLeading:
+        g.leading = a[0]
+        break
+      case OPS.setTextRise:
+        g.rise = a[0]
+        break
+      case OPS.setTextMatrix:
+        tm = lineTm = Array.from(a.length === 1 ? a[0] : a)
+        break
+      case OPS.moveText:
+        move(a[0], a[1])
+        break
+      case OPS.setLeadingMoveText:
+        g.leading = -a[1]
+        move(a[0], a[1])
+        break
+      case OPS.nextLine:
+        move(0, -g.leading)
+        break
+      case OPS.showText: {
+        let str = ''
+        let advance = 0
+        for (const glyph of a[0]) {
+          if (typeof glyph === 'number') {
+            advance -= (glyph / 1000) * g.size
+          } else if (glyph) {
+            str += glyph.unicode
+            advance +=
+              glyph.width * g.unit * g.size +
+              g.charSpacing +
+              (glyph.isSpace ? g.wordSpacing : 0)
+          }
+        }
+        const start = Util.transform(g.ctm, tm)
+        tm = Util.transform(tm, [1, 0, 0, 1, advance * g.hScale, 0])
+        const end = Util.transform(g.ctm, tm)
+        if (str.trim()) {
+          items.push({
+            str,
+            x: Math.min(start[4], end[4]),
+            y: start[5] + g.rise * start[3],
+            w: Math.abs(end[4] - start[4]),
+            h: Math.abs(g.size) * Math.hypot(start[2], start[3]) || 10,
+          })
+        }
+        break
+      }
+      default:
+    }
+  })
+  return items
+}
+
 // Returns the PDF's text as lines, top-to-bottom, each made of the text pieces
 // on that line left-to-right. Large horizontal gaps become "   " so columns
 // stay distinguishable.
@@ -23,16 +151,7 @@ export async function extractLines(file) {
   const lines = []
   for (let pageNo = 1; pageNo <= doc.numPages; pageNo++) {
     const page = await doc.getPage(pageNo)
-    const content = await page.getTextContent()
-    const items = content.items
-      .filter((it) => it.str && it.str.trim())
-      .map((it) => ({
-        str: it.str,
-        x: it.transform[4],
-        y: it.transform[5],
-        w: it.width,
-        h: Math.abs(it.transform[3]) || 10,
-      }))
+    const items = await pageItems(page)
     // Group by baseline (top to bottom), tolerant of tiny offsets.
     items.sort((a, b) => b.y - a.y || a.x - b.x)
     const rows = []
@@ -156,7 +275,43 @@ function classify(desc) {
   return 'other'
 }
 
+// Ledgers may name the entry type in a column after the amounts, e.g.
+// "Receipt - Credit Card" or "Contract charge". That is more reliable than the
+// free-text description. Returns null when there is no such column.
+function classifyByType(type, desc, negative) {
+  if (/^receipt\b/i.test(type)) {
+    if (/\b(refund|reversal|reversed|returned|nsf|void)\b/i.test(`${type} ${desc}`)) return 'other'
+    // Receipts reduce the balance, so a positive one is a payment taken back.
+    if (!negative) return 'other'
+    return INSURANCE_RE.test(`${type} ${desc}`) ? 'insurance' : 'payment'
+  }
+  if (/\bcharge$/i.test(type)) return 'other'
+  return null
+}
+
 // ----------------------------------------------------- patient / guarantor
+
+// Ledger heading: "Jane Doe - 123456" directly above a "Ledger" line.
+function ledgerPatient(lines, i) {
+  if (!/^\s*ledger\s*$/i.test(lines[i + 1]?.text || '')) return ''
+  const m = /^\s*(\D+?)\s+-\s+\d+\s*$/.exec(lines[i].text)
+  return m ? cleanName(m[1]) : ''
+}
+
+// Name on a mailing block that has its lines to itself: name, street, city.
+function mailingName(lines) {
+  for (let i = 0; i + 2 < lines.length; i++) {
+    const [name, street, city] = [0, 1, 2].map((n) => lines[i + n].text.trim())
+    if (
+      /^[A-Za-z][A-Za-z'. -]+$/.test(name) &&
+      /^(\d+\s+\S|p\.?\s?o\.?\s+box)/i.test(street) &&
+      /^[A-Za-z'. -]+,\s*[A-Za-z]{2}\s+\d{5}(-\d{4})?$/.test(city)
+    ) {
+      return cleanName(name)
+    }
+  }
+  return ''
+}
 
 const LABEL_PATTERNS = [
   { key: 'patientName', re: /\bpatient(?:\s+name)?\s*[:#-]\s*(.+)$/i },
@@ -190,8 +345,16 @@ function cleanName(raw) {
 export function parseLines(lines) {
   const result = { patientName: '', responsibleName: '', transactions: [] }
   let currentPatient = ''
+  let isLedger = false
 
-  for (const { text, page } of lines) {
+  for (const [i, { text, page }] of lines.entries()) {
+    const heading = ledgerPatient(lines, i)
+    if (heading) {
+      isLedger = true
+      currentPatient = heading
+      if (!result.patientName) result.patientName = heading
+    }
+
     // Patient / guarantor labels (may appear several times on family statements).
     for (const { key, re } of LABEL_PATTERNS) {
       const m = re.exec(text)
@@ -228,17 +391,20 @@ export function parseLines(lines) {
     // balances. Payments may be shown negative/credit — use the magnitude.
     const amount = amounts[0].value
     if (!(amount > 0)) continue
+    const last = amounts[amounts.length - 1]
+    const type = afterDate.slice(last.index + last.raw.length).trim()
 
     result.transactions.push({
       date: date.iso,
       description: desc,
       amount,
-      kind: classify(desc),
+      kind: classifyByType(type, desc, amounts[0].negative) || classify(desc),
       patient: currentPatient,
       page,
       raw: text.replace(/\s+/g, ' ').trim(),
     })
   }
+  if (isLedger && !result.responsibleName) result.responsibleName = mailingName(lines)
   return result
 }
 

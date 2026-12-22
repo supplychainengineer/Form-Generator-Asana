@@ -79,6 +79,9 @@ export default function ImportStatement() {
         if (parsed.lineCount === 0) {
           error =
             'No text found — this looks like a scanned image. Export the statement as a text PDF from your practice software.'
+        } else if (!parsed.transactions.length) {
+          error =
+            "No payments or charges recognized — this statement's layout isn't supported yet."
         }
         const found = parsed.transactions.filter((t) => t.kind === 'payment').length
         setFiles((list) =>
